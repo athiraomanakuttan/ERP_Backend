@@ -1,5 +1,11 @@
 import { Task } from '../models/Task.model';
 import { Project } from '../models/Project.model';
+import { getEmployeeVisibilityScope, EmployeeAccessContext } from '../utils/employeeAccess';
+import { getProjectVisibilityScope, getTaskVisibilityScope } from '../utils/resourceAccess';
+import { employeeRepository } from '../repositories/EmployeeRepository';
+import { projectRepository } from '../repositories/ProjectRepository';
+import { taskRepository } from '../repositories/TaskRepository';
+import { AppError } from '../utils/AppError';
 import { taskWorkSessionRepository } from '../repositories/TaskWorkSessionRepository';
 
 function monthRange(month: string): { from: Date; to: Date } {
@@ -11,7 +17,19 @@ function monthRange(month: string): { from: Date; to: Date } {
 
 export class WorkSummaryService {
   /** Objective, recorded-time-based summary only - no subjective rating (spec section 16). */
-  async summarize(employeeId: string, params: { month?: string; from?: string; to?: string }) {
+  async summarize(actor: EmployeeAccessContext, employeeId: string, params: { month?: string; from?: string; to?: string }) {
+    if (!actor.isAdmin && employeeId !== actor.id) {
+      const scope = getEmployeeVisibilityScope(actor);
+      const employee = scope === 'none' ? null : await employeeRepository.findByIdPopulatedScoped(employeeId, actor.id, scope);
+      if (!employee) throw AppError.forbidden('You do not have permission to view this employee’s work summary');
+    }
+    const projectScope = getProjectVisibilityScope(actor);
+    const taskScope = getTaskVisibilityScope(actor);
+    const managedProjectIds = taskScope === 'assigned' ? await projectRepository.findManagedIds(actor.id) : [];
+    const taskAccess = taskRepository.accessFilter(actor.id, taskScope, managedProjectIds);
+    const projectAccess = projectRepository.accessFilter(actor.id, projectScope);
+    const taskFilter = { assignees: employeeId, isDeleted: { $ne: true }, ...taskAccess };
+    const accessibleTaskIds = actor.isAdmin ? undefined : (await Task.distinct('_id', taskFilter)).map(id => id.toString());
     let from: Date | undefined;
     let to: Date | undefined;
     if (params.month) {
@@ -22,15 +40,14 @@ export class WorkSummaryService {
     }
 
     const [tasksAssigned, tasksCompleted, tasksPending, projects, totalSeconds] = await Promise.all([
-      Task.countDocuments({ assignees: employeeId, isDeleted: { $ne: true } }),
-      Task.countDocuments({ assignees: employeeId, status: 'completed', isDeleted: { $ne: true } }),
+      Task.countDocuments(taskFilter),
+      Task.countDocuments({ ...taskFilter, status: 'completed' }),
       Task.countDocuments({
-        assignees: employeeId,
+        ...taskFilter,
         status: { $nin: ['completed', 'cancelled'] },
-        isDeleted: { $ne: true },
       }),
-      Project.find({ teamMembers: employeeId, isDeleted: { $ne: true } }).select('name status'),
-      taskWorkSessionRepository.totalSecondsForEmployee(employeeId, from, to),
+      Project.find({ teamMembers: employeeId, isDeleted: { $ne: true }, ...projectAccess }).select('name status'),
+      taskWorkSessionRepository.totalSecondsForEmployee(employeeId, from, to, accessibleTaskIds),
     ]);
 
     return {

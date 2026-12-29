@@ -25,17 +25,26 @@ import { getProjectVisibilityScope, getTaskVisibilityScope, ResourceAccessContex
  * (e.g. joined attendance+leave+task reports) can be added per real report specs.
  */
 export class ReportService {
-  async employees(filters: { search?: string; branch?: string; status?: string }, pagination: PaginationParams) {
-    const query: Record<string, unknown> = {};
+  private async employeeReportFilter(actor: EmployeeAccessContext, employee?: string): Promise<Record<string, unknown>> {
+    const scope = getEmployeeVisibilityScope(actor);
+    if (scope === 'none') throw AppError.forbidden('Employee visibility is required for this report');
+    if (actor.isAdmin) return employee ? { employee } : {};
+    const ids = await employeeRepository.findIdsScoped(actor.id, scope);
+    return { employee: { $in: employee ? ids.filter(id => id === employee) : ids } };
+  }
+
+  async employees(actor: EmployeeAccessContext, filters: { search?: string; branch?: string; status?: string }, pagination: PaginationParams) {
+    const scope = getEmployeeVisibilityScope(actor);
+    if (scope === 'none') throw AppError.forbidden('Employee visibility is required for this report');
+    const query: Record<string, unknown> = { ...employeeRepository.accessFilter(actor.id, scope) };
     if (filters.branch) query.branch = filters.branch;
     if (filters.status) query.status = filters.status;
     if (filters.search) Object.assign(query, multiWordSearch(filters.search, ['firstName', 'lastName', 'email']));
     return employeeRepository.paginatePopulated(query, pagination);
   }
 
-  async attendance(filters: { employee?: string; from?: string; to?: string }, pagination: PaginationParams) {
-    const query: Record<string, unknown> = {};
-    if (filters.employee) query.employee = filters.employee;
+  async attendance(actor: EmployeeAccessContext, filters: { employee?: string; from?: string; to?: string }, pagination: PaginationParams) {
+    const query: Record<string, unknown> = await this.employeeReportFilter(actor, filters.employee);
     if (filters.from || filters.to) {
       query.workDate = {};
       if (filters.from) (query.workDate as Record<string, unknown>).$gte = filters.from;
@@ -54,9 +63,8 @@ export class ReportService {
     return { items, total, page, limit, totalPages: Math.ceil(total / limit) || 1 };
   }
 
-  async leaves(filters: { employee?: string; status?: string }, pagination: PaginationParams) {
-    const query: Record<string, unknown> = { isDeleted: { $ne: true } };
-    if (filters.employee) query.employee = filters.employee;
+  async leaves(actor: EmployeeAccessContext, filters: { employee?: string; status?: string }, pagination: PaginationParams) {
+    const query: Record<string, unknown> = { isDeleted: { $ne: true }, ...await this.employeeReportFilter(actor, filters.employee) };
     if (filters.status) query.status = filters.status;
     const page = pagination.page ?? 1;
     const limit = pagination.limit ?? 20;
@@ -188,8 +196,8 @@ export class ReportService {
     if (!Number.isFinite(workFrom.getTime()) || !Number.isFinite(workTo.getTime()) || workFrom > workTo) throw AppError.badRequest("Invalid work-time date range");
     const projectScope = getProjectVisibilityScope(actor);
     const taskScope = getTaskVisibilityScope(actor);
-    const relatedProjectIds = projectScope === 'assigned' || taskScope === 'assigned'
-      ? await projectRepository.findRelatedIds(actor.id)
+    const relatedProjectIds = taskScope === 'assigned'
+      ? await projectRepository.findManagedIds(actor.id)
       : [];
     const projectAccess = projectRepository.accessFilter(actor.id, projectScope);
     const taskAccess = taskRepository.accessFilter(actor.id, taskScope, relatedProjectIds);
@@ -374,15 +382,20 @@ export class ReportService {
     };
   }
 
-  async projects(filters: { search?: string; status?: string }, pagination: PaginationParams) {
-    const query: Record<string, unknown> = {};
+  async projects(actor: ResourceAccessContext, filters: { search?: string; status?: string }, pagination: PaginationParams) {
+    const scope = getProjectVisibilityScope(actor);
+    if (scope === 'none') throw AppError.forbidden('Project visibility is required for this report');
+    const query: Record<string, unknown> = { ...projectRepository.accessFilter(actor.id, scope) };
     if (filters.status) query.status = filters.status;
     if (filters.search) Object.assign(query, multiWordSearch(filters.search, ['name']));
     return projectRepository.paginatePopulated(query, pagination);
   }
 
-  async tasks(filters: { search?: string; status?: string; project?: string }, pagination: PaginationParams) {
-    const query: Record<string, unknown> = {};
+  async tasks(actor: ResourceAccessContext, filters: { search?: string; status?: string; project?: string }, pagination: PaginationParams) {
+    const scope = getTaskVisibilityScope(actor);
+    if (scope === 'none') throw AppError.forbidden('Task visibility is required for this report');
+    const managedProjectIds = scope === 'assigned' ? await projectRepository.findManagedIds(actor.id) : [];
+    const query: Record<string, unknown> = { ...taskRepository.accessFilter(actor.id, scope, managedProjectIds) };
     if (filters.status) query.status = filters.status;
     if (filters.project) query.project = filters.project;
     if (filters.search) Object.assign(query, multiWordSearch(filters.search, ['title']));
@@ -395,7 +408,8 @@ export class ReportService {
     return branchRepository.paginate(query, pagination);
   }
 
-  async clientCompanies(filters: { search?: string; status?: string }, pagination: PaginationParams) {
+  async clientCompanies(actor: ResourceAccessContext, filters: { search?: string; status?: string }, pagination: PaginationParams) {
+    if (!actor.isAdmin && !actor.permissionKeys.includes('client-companies:view')) throw AppError.forbidden('Client Company View permission is required for this report');
     const query: Record<string, unknown> = {};
     if (filters.status) query.status = filters.status;
     if (filters.search) Object.assign(query, multiWordSearch(filters.search, ['companyName']));

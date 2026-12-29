@@ -59,7 +59,7 @@ export const startTimer = asyncHandler(async (req: Request, res: Response) => {
   sendSuccess(res, { message: 'Task timer started', data: session });
 });
 export const pauseTimer = asyncHandler(async (req: Request, res: Response) => {
-  const session = await taskService.pauseTimer(req.user!.id);
+  const session = await taskService.pauseTimer(req.params.id, req.user!.id);
   sendSuccess(res, { message: 'Task timer paused', data: session });
 });
 export const getTotalTime = asyncHandler(async (req: Request, res: Response) => {

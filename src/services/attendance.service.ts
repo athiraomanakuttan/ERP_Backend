@@ -1,11 +1,13 @@
+import { ClientSession } from 'mongoose';
 import { AttendanceSession } from '../models/Attendance.model';
 import { attendanceRepository } from '../repositories/AttendanceRepository';
 import { employeeRepository } from '../repositories/EmployeeRepository';
-import { taskService } from './task.service';
+import { taskWorkSessionRepository } from '../repositories/TaskWorkSessionRepository';
+import { employeeWorkKey, runWorkStateTransaction } from '../utils/workStateTransaction';
 import { AppError } from '../utils/AppError';
 import { getEmployeeVisibilityScope } from '../utils/employeeAccess';
 
-function dateInTimeZone(date: Date, timeZone: string): string {
+export function dateInTimeZone(date: Date, timeZone: string): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
@@ -43,56 +45,108 @@ export class AttendanceService {
     return { employee, timezone: branch?.timezone || 'UTC', workingEndTime: branch?.workingEndTime || '23:59' };
   }
 
-  private async currentWorkDate(employeeId: string): Promise<string> {
-    const { timezone } = await this.employeeAttendanceContext(employeeId);
-    return dateInTimeZone(new Date(), timezone);
+  // Convert the next local midnight so today's timer is never affected by a prior-day repair.
+  private startOfNextWorkDate(workDate: string, timezone: string): Date {
+    const next = new Date(`${workDate}T00:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    return zonedLocalDateTimeToUtc(next.toISOString().slice(0, 10), '00:00', timezone);
+  }
+
+  private async reconcileStaleLocked(employeeId: string, timezone: string, workingEndTime: string, dbSession: ClientSession, now: Date) {
+    const today = dateInTimeZone(now, timezone);
+    const stale = await attendanceRepository.findStaleOpenSessionsForEmployee(employeeId, today, dbSession);
+    if (new Set(stale.map(row => row.workDate)).size !== stale.length) {
+      throw AppError.conflict('Multiple open attendance records exist for the same day. An administrator must review them.');
+    }
+    for (const row of stale) {
+      const cutoff = zonedLocalDateTimeToUtc(row.workDate, workingEndTime, timezone);
+      // Never end before a known check-in or break event (e.g. an employee worked late).
+      const nextDay = this.startOfNextWorkDate(row.workDate, timezone);
+      const running = await taskWorkSessionRepository.findAllRunningForEmployee(employeeId, dbSession);
+      const timerStarts = running.filter(timer => timer.startTime >= row.checkInTime && timer.startTime < nextDay).map(timer => timer.startTime);
+      const observed = [row.checkInTime, ...timerStarts, ...row.breaks.flatMap(entry => [entry.breakStart, ...(entry.breakEnd ? [entry.breakEnd] : [])])];
+      const checkout = new Date(Math.max(cutoff.getTime(), ...observed.map(date => date.getTime())));
+      if (!Number.isFinite(checkout.getTime()) || checkout > now) throw AppError.conflict('The stale attendance record has invalid timestamps. Administrator review is required.');
+      row.checkOutTime = checkout;
+      for (const entry of row.breaks) if (!entry.breakEnd) entry.breakEnd = checkout;
+      row.correctionReason = row.correctionReason || 'Automatically closed because checkout was missed on a past work day.';
+      await row.save({ session: dbSession });
+      await taskWorkSessionRepository.closeRunningForEmployee(employeeId, 'stale_checkout', checkout, dbSession, nextDay);
+    }
   }
 
   async reconcileStaleOpenSessions(employeeId: string) {
     const { timezone, workingEndTime } = await this.employeeAttendanceContext(employeeId);
-    const today = dateInTimeZone(new Date(), timezone);
-    const stale = await attendanceRepository.findStaleOpenSessionsForEmployee(employeeId, today);
-    for (const session of stale) {
-      let automaticCheckout = zonedLocalDateTimeToUtc(session.workDate, workingEndTime, timezone);
-      if (automaticCheckout.getTime() < session.checkInTime.getTime()) automaticCheckout = new Date(session.checkInTime);
-      session.checkOutTime = automaticCheckout;
-      for (const breakEntry of session.breaks) if (!breakEntry.breakEnd) breakEntry.breakEnd = automaticCheckout;
-      session.correctionReason = session.correctionReason || 'Automatically closed because checkout was missed on a past work day.';
-      await session.save();
-    }
+    const now = new Date();
+    // Avoid creating coordination writes on every ordinary history/report read.
+    if (!(await attendanceRepository.findStaleOpenSessionsForEmployee(employeeId, dateInTimeZone(now, timezone))).length) return;
+    await runWorkStateTransaction([employeeWorkKey(employeeId)], dbSession =>
+      this.reconcileStaleLocked(employeeId, timezone, workingEndTime, dbSession, now));
+  }
+
+  private async singleOpen(employeeId: string, date: string, dbSession: ClientSession) {
+    const rows = await attendanceRepository.findOpenSessionsForEmployee(employeeId, dbSession);
+    if (rows.length > 1) throw AppError.conflict('Multiple open attendance sessions need administrator review.');
+    return rows[0]?.workDate === date ? rows[0] : null;
   }
 
   async checkIn(employeeId: string) {
-    await this.reconcileStaleOpenSessions(employeeId);
-    const workDate = await this.currentWorkDate(employeeId);
-    const open = await attendanceRepository.findOpenSessionForEmployee(employeeId, workDate);
-    if (open) throw AppError.conflict('You are already checked in today');
-    return attendanceRepository.checkIn(employeeId, workDate);
+    const { timezone, workingEndTime } = await this.employeeAttendanceContext(employeeId);
+    return runWorkStateTransaction([employeeWorkKey(employeeId)], async dbSession => {
+      const now = new Date();
+      await this.reconcileStaleLocked(employeeId, timezone, workingEndTime, dbSession, now);
+      const date = dateInTimeZone(now, timezone);
+      if ((await attendanceRepository.findOpenSessionsForEmployee(employeeId, dbSession)).length) {
+        throw AppError.conflict('You already have an open attendance session.');
+      }
+      if (await attendanceRepository.hasOverlap(employeeId, undefined, now, null, dbSession)) throw AppError.conflict('A conflicting attendance record needs administrator review.');
+      return attendanceRepository.checkIn(employeeId, date, now, dbSession);
+    });
   }
 
   async checkOut(employeeId: string) {
-    const workDate = await this.currentWorkDate(employeeId);
-    const open = await attendanceRepository.findOpenSessionForEmployee(employeeId, workDate);
-    if (!open) throw AppError.badRequest('You are not currently checked in today');
-    await taskService.pauseTimerIfRunning(employeeId, 'checkout');
-    return attendanceRepository.checkOut(open._id.toString());
+    await this.reconcileStaleOpenSessions(employeeId);
+    const { timezone } = await this.employeeAttendanceContext(employeeId);
+    return runWorkStateTransaction([employeeWorkKey(employeeId)], async dbSession => {
+      const now = new Date();
+      const row = await this.singleOpen(employeeId, dateInTimeZone(now, timezone), dbSession);
+      if (!row) throw AppError.badRequest('You are not currently checked in today');
+      row.checkOutTime = now;
+      for (const entry of row.breaks) if (!entry.breakEnd) entry.breakEnd = now;
+      await taskWorkSessionRepository.closeRunningForEmployee(employeeId, 'checkout', now, dbSession);
+      await row.save({ session: dbSession });
+      return row;
+    });
   }
 
   async startBreak(employeeId: string) {
-    const workDate = await this.currentWorkDate(employeeId);
-    const open = await attendanceRepository.findOpenSessionForEmployee(employeeId, workDate);
-    if (!open) throw AppError.badRequest('You must be checked in today to start a break');
-    if (open.breaks.some((entry) => !entry.breakEnd)) throw AppError.conflict('You are already on a break');
-    await taskService.pauseTimerIfRunning(employeeId, 'break_start');
-    return attendanceRepository.startBreak(open._id.toString());
+    await this.reconcileStaleOpenSessions(employeeId);
+    const { timezone } = await this.employeeAttendanceContext(employeeId);
+    return runWorkStateTransaction([employeeWorkKey(employeeId)], async dbSession => {
+      const now = new Date();
+      const row = await this.singleOpen(employeeId, dateInTimeZone(now, timezone), dbSession);
+      if (!row) throw AppError.badRequest('You must be checked in today to start a break');
+      if (row.breaks.some(entry => !entry.breakEnd)) throw AppError.conflict('You are already on a break');
+      row.breaks.push({ breakStart: now, breakEnd: null });
+      await taskWorkSessionRepository.closeRunningForEmployee(employeeId, 'break_start', now, dbSession);
+      await row.save({ session: dbSession });
+      return row;
+    });
   }
 
   async endBreak(employeeId: string) {
-    const workDate = await this.currentWorkDate(employeeId);
-    const open = await attendanceRepository.findOpenSessionForEmployee(employeeId, workDate);
-    if (!open) throw AppError.badRequest('You must be checked in today to end a break');
-    if (!open.breaks.some((entry) => !entry.breakEnd)) throw AppError.badRequest('There is no active break to end');
-    return attendanceRepository.endBreak(open._id.toString());
+    await this.reconcileStaleOpenSessions(employeeId);
+    const { timezone } = await this.employeeAttendanceContext(employeeId);
+    return runWorkStateTransaction([employeeWorkKey(employeeId)], async dbSession => {
+      const now = new Date();
+      const row = await this.singleOpen(employeeId, dateInTimeZone(now, timezone), dbSession);
+      if (!row) throw AppError.badRequest('You must be checked in today to end a break');
+      const open = row.breaks.filter(entry => !entry.breakEnd);
+      if (open.length !== 1) throw AppError.badRequest(open.length ? 'Multiple active breaks need administrator review' : 'There is no active break to end');
+      open[0].breakEnd = now;
+      await row.save({ session: dbSession });
+      return row;
+    });
   }
 
   async myToday(employeeId: string) {
@@ -143,15 +197,46 @@ export class AttendanceService {
   }
 
   async correct(sessionId: string, correction: { checkInTime?: Date; checkOutTime?: Date; correctionReason: string }, actor: AttendanceActor) {
-    const session = await AttendanceSession.findById(sessionId);
-    if (!session) throw AppError.notFound('Attendance record not found');
-    await this.assertEmployeeInAttendanceScope(actor, session.employee.toString());
-    if (correction.checkInTime) session.checkInTime = correction.checkInTime;
-    if (correction.checkOutTime) session.checkOutTime = correction.checkOutTime;
-    session.correctionReason = correction.correctionReason;
-    session.correctedBy = actor.id as never;
-    await session.save();
-    return session;
+    const existing = await AttendanceSession.findById(sessionId);
+    if (!existing) throw AppError.notFound('Attendance record not found');
+    const employeeId = existing.employee.toString();
+    await this.assertEmployeeInAttendanceScope(actor, employeeId);
+    const { timezone } = await this.employeeAttendanceContext(employeeId);
+    return runWorkStateTransaction([employeeWorkKey(employeeId)], async dbSession => {
+      const row = await AttendanceSession.findById(sessionId).session(dbSession);
+      if (!row) throw AppError.notFound('Attendance record not found');
+      const wasOpen = !row.checkOutTime;
+      const start = correction.checkInTime ?? row.checkInTime;
+      const end = correction.checkOutTime ?? row.checkOutTime;
+      const now = new Date();
+      if (!Number.isFinite(start.getTime()) || start > now || (end && (!Number.isFinite(end.getTime()) || end > now || end <= start))) {
+        throw AppError.badRequest('Check-out must be after check-in, and attendance times cannot be in the future.');
+      }
+      if (dateInTimeZone(start, timezone) !== row.workDate) throw AppError.badRequest('Check-in must remain on the original branch work date.');
+      // Validate every break against the merged correction, preserving the stored order.
+      let previousEnd = start;
+      for (const entry of row.breaks) {
+        const breakEnd = entry.breakEnd ?? end;
+        if (entry.breakStart < previousEnd || entry.breakStart < start || entry.breakStart > now
+            || (end && entry.breakStart > end) || (breakEnd && (breakEnd < entry.breakStart || breakEnd > now || (end && breakEnd > end)))) {
+          throw AppError.badRequest('Correction would create an invalid or overlapping break interval.');
+        }
+        if (!breakEnd && entry !== row.breaks[row.breaks.length - 1]) throw AppError.badRequest('An open break must be the final break.');
+        if (!entry.breakEnd && end) entry.breakEnd = end;
+        previousEnd = breakEnd ?? now;
+      }
+      if (await attendanceRepository.hasOverlap(employeeId, sessionId, start, end, dbSession)) {
+        throw AppError.conflict('Corrected attendance overlaps another attendance session.');
+      }
+      row.checkInTime = start;
+      row.checkOutTime = end;
+      row.correctionReason = correction.correctionReason;
+      row.correctedBy = actor.id as never;
+      if (wasOpen && end) await taskWorkSessionRepository.closeRunningForEmployee(employeeId, 'attendance_corrected', end, dbSession, this.startOfNextWorkDate(row.workDate, timezone));
+      await row.save({ session: dbSession });
+      return row;
+    });
   }
+
 }
 export const attendanceService = new AttendanceService();

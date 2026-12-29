@@ -14,7 +14,7 @@ function currentActor(req: Request) {
 }
 
 export const create = asyncHandler(async (req: Request, res: Response) => {
-  const employee = await employeeService.create(req.body);
+  const employee = await employeeService.create(req.body, currentActor(req));
   sendSuccess(res, { message: 'Employee created successfully', data: employee }, 201);
 });
 

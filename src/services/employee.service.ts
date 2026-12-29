@@ -3,6 +3,8 @@ import { employeeRepository } from '../repositories/EmployeeRepository';
 import { PaginationParams } from '../repositories/BaseRepository';
 import { AppError } from '../utils/AppError';
 import { IEmployee } from '../models/Employee.model';
+import { IPermission } from '../models/Permission.model';
+import { roleRepository } from '../repositories/RoleRepository';
 import { EmployeeAccessContext, getEmployeeVisibilityScope } from '../utils/employeeAccess';
 
 export interface CreateEmployeeInput {
@@ -25,7 +27,24 @@ export interface CreateEmployeeInput {
 }
 
 export class EmployeeService {
-  async create(input: CreateEmployeeInput): Promise<IEmployee> {
+  async create(input: CreateEmployeeInput, actor: EmployeeAccessContext): Promise<IEmployee> {
+    const role = await roleRepository.findWithPermissions(input.role);
+    if (!role) throw AppError.badRequest('Selected role does not exist');
+    if (!actor.isAdmin) {
+      const permissions = role.permissions as unknown as IPermission[];
+      const permits = (key: string) => {
+        if (actor.permissionKeys.includes(key)) return true;
+        const [module, action] = key.split(':');
+        return ['view', 'view_assigned'].includes(action) && (actor.permissionKeys.includes(`${module}:view_all`) || actor.permissionKeys.includes(`${module}:${action === 'view' ? 'view_assigned' : 'view'}`));
+      };
+      const permitted = !role.isSystemRole && permissions.every(p => p && !p.isDeleted && permits(p.key));
+      if (!permitted) throw AppError.forbidden('You cannot assign a role with permissions beyond your own');
+      const scope = getEmployeeVisibilityScope(actor);
+      if (scope === 'assigned' && !input.reportingManager && !input.teamLead) input = { ...input, reportingManager: actor.id };
+      if (scope === 'none' || (scope === 'assigned' && input.reportingManager !== actor.id && input.teamLead !== actor.id)) {
+        throw AppError.forbidden('You can only create employees within your permitted employee scope');
+      }
+    }
     const existing = await employeeRepository.findByEmail(input.email);
     if (existing) {
       throw AppError.conflict('An employee with this email already exists');
