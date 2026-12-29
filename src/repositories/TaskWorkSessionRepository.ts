@@ -4,6 +4,8 @@ import { Task } from '../models/Task.model';
 
 export interface WorkSessionListFilters {
   employee?: string;
+  allowedEmployeeIds?: string[];
+  allowedTaskIds?: string[];
   task?: string;
   project?: string;
   from?: Date;
@@ -13,6 +15,10 @@ export interface WorkSessionListFilters {
 }
 
 export class TaskWorkSessionRepository {
+  async hasWorkedOnTask(task: string, employee: string): Promise<boolean> {
+    return !!(await TaskWorkSession.exists({ task, employee }));
+  }
+
   async findRunningForEmployee(employeeId: string): Promise<ITaskWorkSession | null> {
     return TaskWorkSession.findOne({ employee: employeeId, endTime: null });
   }
@@ -61,10 +67,11 @@ export class TaskWorkSessionRepository {
     return result[0]?.total ?? 0;
   }
 
-  async totalSecondsForEmployee(employee: string, from?: Date, to?: Date): Promise<number> {
+  async totalSecondsForEmployee(employee: string, from?: Date, to?: Date, allowedTaskIds?: string[]): Promise<number> {
     const match: Record<string, unknown> = {
       employee: new Types.ObjectId(employee),
       endTime: { $ne: null },
+      ...(allowedTaskIds ? { task: { $in: allowedTaskIds.map(id => new Types.ObjectId(id)) } } : {}),
     };
     if (from || to) {
       match.startTime = {};
@@ -108,6 +115,11 @@ export class TaskWorkSessionRepository {
         query.task = { $in: taskIds };
       }
     }
+    // Mandatory authorization filters are intersected, never replaced by user filters.
+    const authorization: Record<string, unknown>[] = [];
+    if (filters.allowedTaskIds) authorization.push({ task: { $in: filters.allowedTaskIds.map(id => new Types.ObjectId(id)) } });
+    if (filters.allowedEmployeeIds) authorization.push({ employee: { $in: filters.allowedEmployeeIds.map(id => new Types.ObjectId(id)) } });
+    if (authorization.length) query.$and = authorization;
     return query;
   }
 

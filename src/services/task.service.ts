@@ -3,6 +3,9 @@ import { taskRepository } from '../repositories/TaskRepository';
 import { projectRepository } from '../repositories/ProjectRepository';
 import { taskWorkSessionRepository } from '../repositories/TaskWorkSessionRepository';
 import { employeeRepository } from '../repositories/EmployeeRepository';
+import { roleRepository } from '../repositories/RoleRepository';
+import { IPermission } from '../models/Permission.model';
+import { getEmployeeVisibilityScope } from '../utils/employeeAccess';
 import { notificationService } from './notification.service';
 import { AppError } from '../utils/AppError';
 import { ITask, TaskStatus } from '../models/Task.model';
@@ -148,6 +151,7 @@ export class TaskService {
     if (!existingTask) throw AppError.notFound('Task not found');
 
     if (data.assignees) {
+      if (['pending_approval', 'completed'].includes(existingTask.status)) throw AppError.conflict('Assignees cannot change while a task is pending approval or completed');
       for (const employeeId of data.assignees as string[]) {
         const isMember = await projectRepository.isEmployeeMember(existingTask.project.toString(), employeeId);
         if (!isMember) {
@@ -155,8 +159,8 @@ export class TaskService {
         }
       }
     }
-    const task = await taskRepository.updateScoped(id, actor.id, scope, projectIds, data);
-    if (!task) throw AppError.notFound('Task not found');
+    const task = await taskRepository.updateScoped(id, actor.id, scope, projectIds, data, data.assignees ? existingTask.status : undefined);
+    if (!task) throw AppError.conflict('Task changed while editing. Refresh and try again.');
     return this.getByIdForResponse(actor, id);
   }
 
@@ -166,75 +170,82 @@ export class TaskService {
     const projectIds = await this.relatedProjectIds(actor, scope);
     const task = await taskRepository.findByIdScoped(taskId, actor.id, scope, projectIds);
     if (!task) throw AppError.notFound('Task not found');
+    if (['pending_approval', 'completed'].includes(task.status)) throw AppError.conflict('Assignees cannot change while a task is pending approval or completed');
     const isMember = await projectRepository.isEmployeeMember(task.project.toString(), employeeId);
     if (!isMember) throw AppError.badRequest('Employee must be added to the project first');
-    await taskRepository.updateScoped(taskId, actor.id, scope, projectIds, { $addToSet: { assignees: employeeId } });
+    const updated = await taskRepository.updateScoped(taskId, actor.id, scope, projectIds, { $addToSet: { assignees: employeeId } }, task.status);
+    if (!updated) throw AppError.conflict('Task changed while assigning. Refresh and try again.');
     return this.getByIdForResponse(actor, taskId);
   }
 
-  private async resolveApprover(employeeId: string): Promise<string> {
+  private async resolveApprover(employeeId: string, task: ITask): Promise<string> {
     const employee = await employeeRepository.findById(employeeId);
-    const teamLeadId = employee?.teamLead?.toString();
-    if (teamLeadId && teamLeadId !== employeeId) return teamLeadId;
-    const managerId = employee?.reportingManager?.toString();
-    if (managerId && managerId !== employeeId) return managerId;
     const admin = await employeeRepository.findAdmin();
-    if (!admin) throw AppError.badRequest('No approver could be resolved for this task');
-    if (admin._id.toString() === employeeId) {
-      throw AppError.badRequest('An independent approver could not be resolved. You cannot approve your own task.');
+    const candidates = [employee?.teamLead?.toString(), employee?.reportingManager?.toString(), admin?._id.toString()];
+    const excluded = new Set([employeeId, ...task.assignees.map(id => id.toString())]);
+    for (const id of new Set(candidates)) {
+      if (!id || excluded.has(id)) continue;
+      const candidate = await employeeRepository.findById(id);
+      if (!candidate || candidate.status !== 'active' || candidate.isDeleted) continue;
+      if (await taskWorkSessionRepository.hasWorkedOnTask(task._id.toString(), id)) continue;
+      if (candidate.isAdmin) return id;
+      const role = await roleRepository.findWithPermissions(candidate.role.toString());
+      const permissions = (role?.permissions as unknown as IPermission[] | undefined) ?? [];
+      if (permissions.some(p => p && !p.isDeleted && p.key === 'tasks:approve')) return id;
     }
-    return admin._id.toString();
+    throw AppError.badRequest('No independent approver with Task Approve permission is available for this task');
+  }
+
+  private async transition(task: ITask, status: TaskStatus, set: Record<string, unknown> = {}, unset: string[] = []) {
+    const updated = await taskRepository.transitionStatus(task._id.toString(), task.status, {
+      $set: { status, ...set },
+      ...(unset.length ? { $unset: Object.fromEntries(unset.map(field => [field, 1])) } : {}),
+    }, task.updatedAt);
+    if (!updated) throw AppError.conflict('Task changed since it was loaded. Refresh and try again.');
+    return updated;
   }
 
   async changeStatus(actor: ResourceAccessContext, taskId: string, newStatus: TaskStatus) {
     const task = await this.getByIdScoped(actor, taskId);
-    const isAssignee = task.assignees.some((assigneeId) => assigneeId.toString() === actor.id);
-    const canEditStatus = actor.isAdmin || actor.permissionKeys.includes('tasks:edit') || isAssignee;
-    if (!canEditStatus) throw AppError.forbidden('You do not have permission to change this task status');
+    const isAssignee = task.assignees.some(assigneeId => assigneeId.toString() === actor.id);
+    if (!actor.isAdmin && !actor.permissionKeys.includes('tasks:edit') && !isAssignee) {
+      throw AppError.forbidden('You do not have permission to change this task status');
+    }
+    // Pending approval must be resolved exclusively via the independent approval endpoint.
+    if (newStatus === 'pending_approval' || task.status === 'pending_approval') {
+      throw AppError.conflict('Task is pending approval. Only an independent approver can approve or reopen it.');
+    }
+    if (newStatus === 'reopened' && !actor.isAdmin) throw AppError.forbidden('Only an approver can reopen a task');
     if (task.status === 'completed' && !actor.isAdmin) {
       throw AppError.forbidden('An approved completed task is locked and cannot be changed by an employee');
     }
+    if (newStatus === task.status) return this.getByIdForResponse(actor, taskId);
 
-    // Admin status changes are an explicit administrative override. They do not enter
-    // the employee approval workflow, so Admin can correct/manage task states directly.
-    if (actor.isAdmin && newStatus === 'completed') {
+    const approvalFields = ['pendingApprover', 'submittedBy', 'submittedForApprovalAt', 'approvedBy', 'approvedAt'];
+    if (newStatus === 'completed') {
+      const participated = isAssignee || task.submittedBy?.toString() === actor.id
+        || await taskWorkSessionRepository.hasWorkedOnTask(taskId, actor.id);
       const running = await taskWorkSessionRepository.findRunningForEmployee(actor.id);
+      if (actor.isAdmin && !participated) {
+        await this.transition(task, 'completed', { approvedBy: actor.id, approvedAt: new Date() }, ['pendingApprover', 'submittedBy', 'submittedForApprovalAt']);
+      } else {
+        const approver = await this.resolveApprover(actor.id, task);
+        await this.transition(task, 'pending_approval', { pendingApprover: approver, submittedBy: actor.id, submittedForApprovalAt: new Date() }, ['approvedBy', 'approvedAt']);
+        await notificationService.notify(approver, 'task_submitted', {
+          title: 'Task pending your approval',
+          message: `"${task.title}" was marked complete and needs your approval.`,
+          relatedEntityType: 'Task',
+          relatedEntityId: taskId,
+        });
+      }
       if (running?.task.toString() === taskId) {
         await taskWorkSessionRepository.endSession(running._id.toString(), 'task_completed');
       }
-      task.status = 'completed';
-      task.pendingApprover = undefined;
-      task.submittedBy = undefined;
-      task.submittedForApprovalAt = undefined;
-      task.approvedBy = actor.id as never;
-      task.approvedAt = new Date();
-      await task.save();
+      // The actor remains authorized through assignment, management or admin access.
       return this.getByIdForResponse(actor, taskId);
     }
 
-    if (newStatus === 'completed' && task.status !== 'pending_approval') {
-      const approver = await this.resolveApprover(actor.id);
-      const running = await taskWorkSessionRepository.findRunningForEmployee(actor.id);
-      if (running?.task.toString() === taskId) {
-        await taskWorkSessionRepository.endSession(running._id.toString(), 'task_completed');
-      }
-      task.status = 'pending_approval';
-      task.pendingApprover = approver as never;
-      task.submittedBy = actor.id as never;
-      task.submittedForApprovalAt = new Date();
-      await task.save();
-      await notificationService.notify(approver, 'task_submitted', {
-        title: 'Task pending your approval',
-        message: `"${task.title}" was marked complete and needs your approval.`,
-        relatedEntityType: 'Task',
-        relatedEntityId: task._id.toString(),
-      });
-      return this.getByIdForResponse(actor, taskId);
-    }
-
-    task.status = newStatus;
-    task.pendingApprover = undefined;
-    await task.save();
+    await this.transition(task, newStatus, {}, approvalFields);
     return this.getByIdForResponse(actor, taskId);
   }
 
@@ -244,7 +255,7 @@ export class TaskService {
 
     const workedOnTask = task.assignees.some((assigneeId) => assigneeId.toString() === actor.id);
     const submittedOwnTask = task.submittedBy?.toString() === actor.id;
-    if (workedOnTask || submittedOwnTask) {
+    if (workedOnTask || submittedOwnTask || await taskWorkSessionRepository.hasWorkedOnTask(taskId, actor.id)) {
       throw AppError.forbidden('You cannot approve or reopen a task that you worked on or submitted yourself');
     }
     if (!actor.isAdmin && task.pendingApprover?.toString() !== actor.id) {
@@ -255,11 +266,9 @@ export class TaskService {
       throw AppError.forbidden(`You do not have permission to ${decision === 'approve' ? 'approve' : 'reopen'} this task`);
     }
 
-    task.status = decision === 'approve' ? 'completed' : 'reopened';
-    task.pendingApprover = undefined;
-    task.approvedBy = decision === 'approve' ? (actor.id as never) : undefined;
-    task.approvedAt = decision === 'approve' ? new Date() : undefined;
-    await task.save();
+    const updated = await this.transition(task, decision === 'approve' ? 'completed' : 'reopened',
+      decision === 'approve' ? { approvedBy: actor.id, approvedAt: new Date() } : {},
+      decision === 'approve' ? ['pendingApprover'] : ['pendingApprover', 'submittedBy', 'submittedForApprovalAt', 'approvedBy', 'approvedAt']);
 
     for (const assigneeId of task.assignees) {
       await notificationService.notify(assigneeId.toString(), 'task_completed', {
@@ -269,7 +278,9 @@ export class TaskService {
         relatedEntityId: task._id.toString(),
       });
     }
-    return this.getByIdForResponse(actor, taskId);
+    // A valid assigned approver may lose pending-task visibility after a decision.
+    // Return the already-authorized result rather than reporting a false failure.
+    return (await taskRepository.findByIdPopulated(taskId)) ?? updated;
   }
 
   async remove(actor: ResourceAccessContext, id: string) {
@@ -291,8 +302,7 @@ export class TaskService {
     const running = await taskWorkSessionRepository.findRunningForEmployee(employeeId);
     if (running) throw AppError.conflict('Pause your current task before starting another one');
     if (['to_do', 'on_hold', 'reopened'].includes(task.status)) {
-      task.status = 'in_progress';
-      await task.save();
+      await this.transition(task, 'in_progress');
     }
     return taskWorkSessionRepository.start(taskId, employeeId);
   }
@@ -311,6 +321,11 @@ export class TaskService {
 
   async getTotalTime(actor: ResourceAccessContext, taskId: string, employeeId: string) {
     await this.getByIdScoped(actor, taskId);
+    if (employeeId !== actor.id && !canViewAllWorkTime(actor)) {
+      const scope = getEmployeeVisibilityScope(actor);
+      const employee = scope === 'none' ? null : await employeeRepository.findByIdPopulatedScoped(employeeId, actor.id, scope);
+      if (!employee) throw AppError.forbidden('You do not have permission to view this employee’s task time');
+    }
     const seconds = await taskWorkSessionRepository.totalSecondsForTaskEmployee(taskId, employeeId);
     return { taskId, employeeId, totalSeconds: seconds };
   }

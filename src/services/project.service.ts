@@ -3,7 +3,7 @@ import { projectRepository } from '../repositories/ProjectRepository';
 import { AppError } from '../utils/AppError';
 import { notificationService } from './notification.service';
 import { employeeRepository } from '../repositories/EmployeeRepository';
-import { getProjectVisibilityScope, getTaskVisibilityScope, ResourceAccessContext } from '../utils/resourceAccess';
+import { canViewAllWorkTime, getProjectVisibilityScope, getTaskVisibilityScope, ResourceAccessContext } from '../utils/resourceAccess';
 import { taskWorkSessionRepository } from '../repositories/TaskWorkSessionRepository';
 import { taskRepository } from '../repositories/TaskRepository';
 
@@ -41,7 +41,7 @@ export class ProjectService {
     if (filters.clientCompany) query.clientCompany = filters.clientCompany;
     if (filters.search) Object.assign(query, multiWordSearch(filters.search, ['name', 'description']));
     const result = await projectRepository.paginatePopulated(query, pagination);
-    if (getTaskVisibilityScope(actor) === 'none') return result;
+    if (!canViewAllWorkTime(actor)) return result;
     const totals = await taskWorkSessionRepository.totalsForProjectIds(result.items.map((project) => project._id.toString()));
     return {
       ...result,

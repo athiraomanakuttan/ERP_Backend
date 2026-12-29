@@ -25,7 +25,7 @@ export const analytics = asyncHandler(async (req: Request, res: Response) => {
 
 export const employees = asyncHandler(async (req: Request, res: Response) => {
   const { search, branch, status } = req.query as Record<string, string | undefined>;
-  const result = await reportService.employees({ search, branch, status }, pagination(req));
+  const result = await reportService.employees(currentActor(req), { search, branch, status }, pagination(req));
   sendSuccess(res, { message: 'Employee report retrieved', data: result.items, meta: result });
 });
 
@@ -41,22 +41,22 @@ export const attendanceSummary = asyncHandler(async (req: Request, res: Response
 
 export const attendance = asyncHandler(async (req: Request, res: Response) => {
   const { employee, from, to } = req.query as Record<string, string | undefined>;
-  const result = await reportService.attendance({ employee, from, to }, pagination(req));
+  const result = await reportService.attendance(currentActor(req), { employee, from, to }, pagination(req));
   sendSuccess(res, { message: 'Attendance report retrieved', data: result.items, meta: result });
 });
 export const leaves = asyncHandler(async (req: Request, res: Response) => {
   const { employee, status } = req.query as Record<string, string | undefined>;
-  const result = await reportService.leaves({ employee, status }, pagination(req));
+  const result = await reportService.leaves(currentActor(req), { employee, status }, pagination(req));
   sendSuccess(res, { message: 'Leave report retrieved', data: result.items, meta: result });
 });
 export const projects = asyncHandler(async (req: Request, res: Response) => {
   const { search, status } = req.query as Record<string, string | undefined>;
-  const result = await reportService.projects({ search, status }, pagination(req));
+  const result = await reportService.projects(currentActor(req), { search, status }, pagination(req));
   sendSuccess(res, { message: 'Project report retrieved', data: result.items, meta: result });
 });
 export const tasks = asyncHandler(async (req: Request, res: Response) => {
   const { search, status, project } = req.query as Record<string, string | undefined>;
-  const result = await reportService.tasks({ search, status, project }, pagination(req));
+  const result = await reportService.tasks(currentActor(req), { search, status, project }, pagination(req));
   sendSuccess(res, { message: 'Task report retrieved', data: result.items, meta: result });
 });
 export const branches = asyncHandler(async (req: Request, res: Response) => {
@@ -66,6 +66,6 @@ export const branches = asyncHandler(async (req: Request, res: Response) => {
 });
 export const clientCompanies = asyncHandler(async (req: Request, res: Response) => {
   const { search, status } = req.query as Record<string, string | undefined>;
-  const result = await reportService.clientCompanies({ search, status }, pagination(req));
+  const result = await reportService.clientCompanies(currentActor(req), { search, status }, pagination(req));
   sendSuccess(res, { message: 'Client company report retrieved', data: result.items, meta: result });
 });

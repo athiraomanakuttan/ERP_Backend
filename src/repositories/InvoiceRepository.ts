@@ -1,6 +1,6 @@
-import { FilterQuery } from 'mongoose';
+import { ClientSession, FilterQuery, UpdateQuery } from 'mongoose';
 import { BaseRepository } from './BaseRepository';
-import { Invoice, IInvoice } from '../models/Invoice.model';
+import { Invoice, IInvoice, InvoiceStatus } from '../models/Invoice.model';
 
 class InvoiceRepository extends BaseRepository<IInvoice> {
   constructor() { super(Invoice); }
@@ -87,6 +87,25 @@ class InvoiceRepository extends BaseRepository<IInvoice> {
       },
       { $sort: { [sortField]: direction, category: 1 } as any },
     ]);
+  }
+
+  async findForPayment(id: string, session: ClientSession) {
+    return Invoice.findOne({ _id: id, isDeleted: { $ne: true } }).session(session);
+  }
+
+  async updatePaymentState(invoice: IInvoice, paymentState: Pick<IInvoice, 'amountPaid' | 'balanceDue' | 'status'>, session: ClientSession) {
+    return Invoice.findOneAndUpdate(
+      { _id: invoice._id, isDeleted: { $ne: true }, status: invoice.status,
+        amountPaid: invoice.amountPaid, balanceDue: invoice.balanceDue },
+      { $set: paymentState }, { new: true, runValidators: true, session }
+    );
+  }
+
+  async updateIfStatus(id: string, status: InvoiceStatus, update: UpdateQuery<IInvoice>) {
+    return Invoice.findOneAndUpdate(
+      { _id: id, isDeleted: { $ne: true }, status },
+      update, { new: true, runValidators: true }
+    );
   }
 
   async findPopulatedById(id: string) {

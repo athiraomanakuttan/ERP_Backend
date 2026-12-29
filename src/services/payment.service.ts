@@ -5,27 +5,37 @@ import { invoiceService } from './invoice.service';
 import { AppError } from '../utils/AppError';
 import { roundMoney } from '../utils/invoiceMath';
 import { multiWordSearch } from '../utils/escapeRegex';
+import { runPaymentTransaction } from '../utils/paymentTransaction';
 
 class PaymentService {
   async create(data: Partial<IPayment> & { invoice: string; amountReceived: number; bankCharges?: number }, actorId: string) {
-    const invoice = await invoiceService.getById(data.invoice);
-    if (invoice.status === 'draft') throw AppError.badRequest('Issue the invoice before recording payment');
-    if (invoice.status === 'paid') throw AppError.badRequest('Invoice is already fully paid');
-    const duplicate = await paymentRepository.findOne({ paymentId: data.paymentId } as FilterQuery<IPayment>);
-    if (duplicate) throw AppError.conflict('Payment ID already exists');
-    const bankCharges = Number(data.bankCharges || 0);
-    const netDeposited = roundMoney(data.amountReceived - bankCharges);
-    if (netDeposited < 0) throw AppError.badRequest('Bank charges cannot exceed amount received');
-    const payment = await paymentRepository.create({
-      ...data,
-      invoice: invoice._id,
-      customer: ((invoice.customer as any)?._id ?? invoice.customer) as never,
-      bankCharges,
-      netDeposited,
-      createdBy: actorId as never,
+    const paymentId = data.paymentId?.trim();
+    const amount = roundMoney(data.amountReceived);
+    const bankCharges = Number(data.bankCharges ?? 0);
+    if (!paymentId || !Number.isFinite(data.amountReceived) || amount <= 0 || Math.abs(amount - data.amountReceived) > 1e-8) {
+      throw AppError.badRequest('Payment ID and a positive amount with at most three decimal places are required');
+    }
+    if (!Number.isFinite(bankCharges) || bankCharges < 0 || Math.abs(roundMoney(bankCharges) - bankCharges) > 1e-8 || bankCharges > amount) {
+      throw AppError.badRequest('Bank charges must be non-negative, use at most three decimal places, and not exceed amount received');
+    }
+    const netDeposited = roundMoney(amount - bankCharges);
+    // Session reads and both writes are kept in the same transaction. The driver retries
+    // transient write conflicts, so concurrent payments see the newly committed balance.
+    return runPaymentTransaction(async session => {
+      const duplicate = await paymentRepository.findByPaymentId(paymentId, session);
+      if (duplicate) throw AppError.conflict('Payment ID already exists; check payment history before retrying');
+      const invoice = await invoiceService.applyPayment(data.invoice, amount, session);
+      return paymentRepository.createInTransaction({
+        ...data,
+        paymentId,
+        amountReceived: amount,
+        invoice: invoice._id,
+        customer: invoice.customer,
+        bankCharges,
+        netDeposited,
+        createdBy: actorId as never,
+      }, session);
     });
-    await invoiceService.applyPayment(invoice._id.toString(), data.amountReceived);
-    return payment;
   }
   async list(filters: { invoice?: string; customer?: string; search?: string; paymentMode?: IPayment['paymentMode']; fromDate?: string; toDate?: string }, page = 1, limit = 20) {
     const query: FilterQuery<IPayment> = {};

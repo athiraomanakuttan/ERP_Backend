@@ -1,4 +1,4 @@
-import { FilterQuery } from 'mongoose';
+import { ClientSession, FilterQuery } from 'mongoose';
 import { invoiceRepository } from '../repositories/InvoiceRepository';
 import { invoiceCounterRepository } from '../repositories/InvoiceCounterRepository';
 import { customerService } from './customer.service';
@@ -149,39 +149,54 @@ class InvoiceService {
       update.customerVatNumber = customer.vatNumber;
       update.currency = customer.currency;
     }
-    const updated = await invoiceRepository.updateById(id, update);
-    if (!updated) throw AppError.notFound('Invoice not found');
+    const updated = await invoiceRepository.updateIfStatus(id, 'draft', update);
+    if (!updated) throw AppError.conflict('Invoice changed while editing. Refresh and try again.');
     return updated;
   }
 
   async issue(id: string) {
     const invoice = await this.getById(id);
     if (invoice.status !== 'draft') throw AppError.badRequest('Only draft invoices can be issued');
-    return invoiceRepository.updateById(id, { status: 'issued', issuedAt: new Date() });
+    const updated = await invoiceRepository.updateIfStatus(id, 'draft', { status: 'issued', issuedAt: new Date() });
+    if (!updated) throw AppError.conflict('Invoice changed while issuing. Refresh and try again.');
+    return updated;
   }
 
   async cancel(id: string) {
     const invoice = await this.getById(id);
     if (invoice.status === 'paid' || invoice.status === 'partially_paid') throw AppError.badRequest('Paid or partially paid invoices cannot be cancelled');
-    return invoiceRepository.updateById(id, { status: 'cancelled', cancelledAt: new Date() });
+    if (invoice.status === 'cancelled') return invoice;
+    const updated = await invoiceRepository.updateIfStatus(id, invoice.status, { status: 'cancelled', cancelledAt: new Date() });
+    if (!updated) throw AppError.conflict('Invoice changed while cancelling. Refresh and try again.');
+    return updated;
   }
 
   async remove(id: string) {
     const invoice = await this.getById(id);
     if (invoice.status !== 'draft' && invoice.status !== 'cancelled') throw AppError.badRequest('Only draft or cancelled invoices can be deleted');
-    await invoiceRepository.softDeleteById(id);
+    const removed = await invoiceRepository.updateIfStatus(id, invoice.status, { isDeleted: true });
+    if (!removed) throw AppError.conflict('Invoice changed while deleting. Refresh and try again.');
   }
 
-  async applyPayment(id: string, amount: number) {
-    const invoice = await this.getById(id);
+  /** Apply a payment within the caller's transaction. Never call without a session. */
+  async applyPayment(id: string, amount: number, session: ClientSession) {
+    if (!session.inTransaction()) throw new AppError('Payment requires an active database transaction', 500);
+    const invoice = await invoiceRepository.findForPayment(id, session);
+    if (!invoice) throw AppError.notFound('Invoice not found');
+    if (invoice.status === 'draft') throw AppError.badRequest('Issue the invoice before recording payment');
     if (invoice.status === 'cancelled') throw AppError.badRequest('Cancelled invoice cannot receive payment');
-    if (amount > invoice.balanceDue + 0.0001) throw AppError.badRequest('Amount received exceeds invoice balance');
+    if (invoice.status === 'paid') throw AppError.badRequest('Invoice is already fully paid');
+    if (!Number.isFinite(amount) || amount <= 0 || amount > invoice.balanceDue + 0.0000001) {
+      throw AppError.badRequest('Amount received exceeds invoice balance or is invalid');
+    }
     const amountPaid = roundMoney(invoice.amountPaid + amount);
+    if (amountPaid > invoice.grandTotal + 0.0000001) throw AppError.badRequest('Amount received exceeds invoice total');
     const balanceDue = roundMoney(Math.max(0, invoice.grandTotal - amountPaid));
     const status: InvoiceStatus = balanceDue <= 0 ? 'paid' : 'partially_paid';
-    const updated = await invoiceRepository.updateById(id, { amountPaid, balanceDue, status });
-    if (!updated) throw AppError.notFound('Invoice not found');
+    const updated = await invoiceRepository.updatePaymentState(invoice, { amountPaid, balanceDue, status }, session);
+    if (!updated) throw AppError.conflict('Invoice balance changed. Refresh and try again.');
     return updated;
   }
+
 }
 export const invoiceService = new InvoiceService();

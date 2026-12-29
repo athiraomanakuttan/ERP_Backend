@@ -1,5 +1,5 @@
 import { BaseRepository } from './BaseRepository';
-import { Task, ITask } from '../models/Task.model';
+import { Task, ITask, TaskStatus } from '../models/Task.model';
 import { ResourceVisibilityScope } from '../utils/resourceAccess';
 import { Project } from '../models/Project.model';
 import { ClientCompany } from '../models/ClientCompany.model';
@@ -89,12 +89,26 @@ export class TaskRepository extends BaseRepository<ITask> {
     return Task.findOne({ _id: id, isDeleted: { $ne: true }, ...this.accessFilter(actorId, scope, relatedProjectIds) }).populate(POPULATE_FIELDS);
   }
 
-  async updateScoped(id: string, actorId: string, scope: ResourceVisibilityScope, relatedProjectIds: string[], update: Record<string, unknown>): Promise<ITask | null> {
+  async updateScoped(id: string, actorId: string, scope: ResourceVisibilityScope, relatedProjectIds: string[], update: Record<string, unknown>, expectedStatus?: TaskStatus): Promise<ITask | null> {
     return Task.findOneAndUpdate(
-      { _id: id, isDeleted: { $ne: true }, ...this.accessFilter(actorId, scope, relatedProjectIds) },
+      { _id: id, isDeleted: { $ne: true }, ...this.accessFilter(actorId, scope, relatedProjectIds), ...(expectedStatus ? { status: expectedStatus } : {}) },
       update,
       { new: true, runValidators: true }
     );
+  }
+
+  /** Apply a state transition only if the observed task is still in that state. */
+  async transitionStatus(id: string, expected: TaskStatus, update: Record<string, unknown>, expectedUpdatedAt?: Date): Promise<ITask | null> {
+    return Task.findOneAndUpdate(
+      { _id: id, isDeleted: { $ne: true }, status: expected, ...(expectedUpdatedAt ? { updatedAt: expectedUpdatedAt } : {}) },
+      update,
+      { new: true, runValidators: true }
+    );
+  }
+
+  async visibleTaskIdsForProject(projectId: string, actorId: string, scope: ResourceVisibilityScope, managedProjectIds: string[] = []): Promise<string[]> {
+    const ids = await Task.distinct('_id', { project: projectId, isDeleted: { $ne: true }, ...this.accessFilter(actorId, scope, managedProjectIds) });
+    return ids.map(id => id.toString());
   }
 
   async softDeleteScoped(id: string, actorId: string, scope: ResourceVisibilityScope, relatedProjectIds: string[]): Promise<ITask | null> {

@@ -3,6 +3,7 @@ import { taskRepository } from '../repositories/TaskRepository';
 import { projectRepository } from '../repositories/ProjectRepository';
 import { employeeRepository } from '../repositories/EmployeeRepository';
 import { AppError } from '../utils/AppError';
+import { getEmployeeVisibilityScope } from '../utils/employeeAccess';
 import { canViewAllWorkTime, getProjectVisibilityScope, getTaskVisibilityScope, ResourceAccessContext } from '../utils/resourceAccess';
 
 export class WorkTimeService {
@@ -30,15 +31,18 @@ export class WorkTimeService {
     const project = await projectRepository.findByIdPopulatedScoped(filters.project, actor.id, projectScope);
     if (!project) throw AppError.notFound('Project not found');
 
-    if (filters.task) {
-      const relatedProjectIds = await projectRepository.findRelatedIds(actor.id);
-      const task = await taskRepository.findByIdScoped(filters.task, actor.id, taskScope, relatedProjectIds);
-      if (!task || task.project.toString() !== filters.project) {
-        throw AppError.forbidden('You do not have access to this task in the selected project');
-      }
+    const managedProjectIds = taskScope === 'assigned' ? await projectRepository.findManagedIds(actor.id) : [];
+    const allowedTaskIds = await taskRepository.visibleTaskIdsForProject(filters.project, actor.id, taskScope, managedProjectIds);
+    if (filters.task && !allowedTaskIds.includes(filters.task)) {
+      throw AppError.forbidden('You do not have access to this task in the selected project');
     }
-
-    return taskWorkSessionRepository.listDetailed(filters, pagination);
+    const employeeScope = getEmployeeVisibilityScope(actor);
+    const visibleEmployees = employeeScope === 'none' ? [] : await employeeRepository.findIdsScoped(actor.id, employeeScope);
+    const allowedEmployeeIds = [...new Set([actor.id, ...visibleEmployees])];
+    if (filters.employee && !allowedEmployeeIds.includes(filters.employee)) {
+      throw AppError.forbidden('You do not have access to this employee’s work time');
+    }
+    return taskWorkSessionRepository.listDetailed({ ...filters, allowedTaskIds, allowedEmployeeIds }, pagination);
   }
 
   async listForEmployee(employeeId: string, filters: {
