@@ -15,7 +15,10 @@
     "seed:resource-scopes": "ts-node src/seeders/resourcePermissionScopeSeeder.ts",
     "test:phase12": "npm run build && node tests/phase-1-2.integration.cjs",
     "audit:payments": "ts-node src/scripts/auditInvoicePayments.ts --read-only",
-    "test:phase12:unit": "npm run build && node tests/phase-1-2.unit.cjs"
+    "test:phase12:unit": "npm run build && node tests/phase-1-2.unit.cjs",
+    "test:phase3": "npm run build && node tests/phase-3.integration.cjs",
+    "test:phase3:unit": "npm run build && node tests/phase-3.unit.cjs",
+    "audit:work-state": "ts-node src/scripts/auditWorkState.ts --read-only"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

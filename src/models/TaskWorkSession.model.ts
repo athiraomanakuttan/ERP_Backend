@@ -12,7 +12,7 @@ export interface ITaskWorkSession extends Document {
   startTime: Date;
   endTime?: Date | null;
   durationSeconds?: number;
-  endReason?: 'manual_pause' | 'checkout' | 'break_start' | 'task_completed' | 'manual_entry' | 'logout';
+  endReason?: 'manual_pause' | 'checkout' | 'break_start' | 'task_completed' | 'task_closed' | 'stale_checkout' | 'attendance_corrected' | 'manual_entry' | 'logout';
   entryType: 'automatic' | 'manual';
   manualReason?: string;
   createdBy?: Types.ObjectId;
@@ -29,7 +29,7 @@ const taskWorkSessionSchema = new Schema<ITaskWorkSession>(
     durationSeconds: { type: Number, default: null },
     endReason: {
       type: String,
-      enum: ['manual_pause', 'checkout', 'break_start', 'task_completed', 'manual_entry', 'logout'],
+      enum: ['manual_pause', 'checkout', 'break_start', 'task_completed', 'task_closed', 'stale_checkout', 'attendance_corrected', 'manual_entry', 'logout'],
     },
     entryType: { type: String, enum: ['automatic', 'manual'], default: 'automatic', index: true },
     manualReason: { type: String, trim: true },
@@ -39,8 +39,9 @@ const taskWorkSessionSchema = new Schema<ITaskWorkSession>(
 );
 
 // A given employee should have at most one running automatic session at a time.
-// The service layer enforces this rule before creating a new session.
+// Both the transactional service and this partial unique index enforce it.
 taskWorkSessionSchema.index({ employee: 1, endTime: 1 });
+taskWorkSessionSchema.index({ employee: 1 }, { name: 'unique_running_task_per_employee', unique: true, partialFilterExpression: { endTime: null } });
 taskWorkSessionSchema.index({ task: 1, employee: 1 });
 taskWorkSessionSchema.index({ employee: 1, startTime: 1, endTime: 1 });
 

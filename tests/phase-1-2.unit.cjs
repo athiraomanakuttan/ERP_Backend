@@ -19,6 +19,10 @@ const {AttendanceSession}=require('../dist/models/Attendance.model');
 const {LeaveRequest}=require('../dist/models/Leave.model');
 const {Task}=require('../dist/models/Task.model');
 const {runPaymentTransaction}=require('../dist/utils/paymentTransaction');
+const {WorkStateLock}=require('../dist/models/WorkStateLock.model');
+WorkStateLock.updateOne=async()=>({matchedCount:1});
+mongoose.connection.transaction=async callback=>callback({inTransaction:()=>true});
+taskWorkSessionRepository.closeRunningForTask=async()=>{};
 let count=0;
 async function check(name,fn){await fn();count++;console.log('PASS:',name);}
 const admin={id:'000000000000000000000001',isAdmin:true,permissionKeys:[]};

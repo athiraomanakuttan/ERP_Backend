@@ -40,5 +40,6 @@ const attendanceSessionSchema = new Schema<IAttendanceSession>(
 );
 
 attendanceSessionSchema.index({ employee: 1, workDate: 1 });
+attendanceSessionSchema.index({ employee: 1 }, { name: 'unique_open_attendance_per_employee', unique: true, partialFilterExpression: { checkOutTime: null } });
 
 export const AttendanceSession = model<IAttendanceSession>('AttendanceSession', attendanceSessionSchema);

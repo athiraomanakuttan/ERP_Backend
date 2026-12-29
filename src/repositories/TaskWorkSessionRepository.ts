@@ -1,4 +1,4 @@
-import { Types } from 'mongoose';
+import { ClientSession, Types } from 'mongoose';
 import { TaskWorkSession, ITaskWorkSession } from '../models/TaskWorkSession.model';
 import { Task } from '../models/Task.model';
 
@@ -15,16 +15,21 @@ export interface WorkSessionListFilters {
 }
 
 export class TaskWorkSessionRepository {
-  async hasWorkedOnTask(task: string, employee: string): Promise<boolean> {
-    return !!(await TaskWorkSession.exists({ task, employee }));
+  async hasWorkedOnTask(task: string, employee: string, session?: ClientSession): Promise<boolean> {
+    return !!(await TaskWorkSession.exists({ task, employee }).session(session ?? null));
   }
 
-  async findRunningForEmployee(employeeId: string): Promise<ITaskWorkSession | null> {
-    return TaskWorkSession.findOne({ employee: employeeId, endTime: null });
+  async findRunningForEmployee(employeeId: string, session?: ClientSession): Promise<ITaskWorkSession | null> {
+    return TaskWorkSession.findOne({ employee: employeeId, endTime: null }).sort({ startTime: -1 }).session(session ?? null);
   }
 
-  async start(task: string, employee: string): Promise<ITaskWorkSession> {
-    return TaskWorkSession.create({ task, employee, startTime: new Date(), entryType: 'automatic' });
+  async findAllRunningForEmployee(employeeId: string, session?: ClientSession): Promise<ITaskWorkSession[]> {
+    return TaskWorkSession.find({ employee: employeeId, endTime: null }).sort({ startTime: 1 }).session(session ?? null);
+  }
+
+  async start(task: string, employee: string, session: ClientSession, now = new Date()): Promise<ITaskWorkSession> {
+    const [created] = await TaskWorkSession.create([{ task, employee, startTime: now, entryType: 'automatic' }], { session });
+    return created;
   }
 
   async createManual(data: {
@@ -35,22 +40,38 @@ export class TaskWorkSessionRepository {
     durationSeconds: number;
     manualReason: string;
     createdBy: string;
-  }): Promise<ITaskWorkSession> {
-    return TaskWorkSession.create({
+  }, session: ClientSession): Promise<ITaskWorkSession> {
+    const [created] = await TaskWorkSession.create([{
       ...data,
       entryType: 'manual',
       endReason: 'manual_entry',
-    });
+    }], { session });
+    return created;
   }
 
-  async endSession(id: string, endReason: ITaskWorkSession['endReason']): Promise<ITaskWorkSession | null> {
-    const session = await TaskWorkSession.findById(id);
-    if (!session || session.endTime) return session;
-    session.endTime = new Date();
-    session.durationSeconds = Math.max(0, Math.round((session.endTime.getTime() - session.startTime.getTime()) / 1000));
-    session.endReason = endReason;
-    await session.save();
-    return session;
+  async endSession(id: string, endReason: ITaskWorkSession['endReason'], cutoff: Date, session: ClientSession): Promise<ITaskWorkSession | null> {
+    const open = await TaskWorkSession.findOne({ _id: id, endTime: null }).session(session);
+    if (!open) return null;
+    const endTime = new Date(Math.max(cutoff.getTime(), open.startTime.getTime()));
+    return TaskWorkSession.findOneAndUpdate(
+      { _id: id, endTime: null },
+      { $set: { endTime, durationSeconds: Math.max(0, Math.round((endTime.getTime() - open.startTime.getTime()) / 1000)), endReason } },
+      { new: true, runValidators: true, session }
+    );
+  }
+
+  async closeRunningForEmployee(employeeId: string, reason: ITaskWorkSession['endReason'], cutoff: Date, session: ClientSession, startedBefore?: Date) {
+    const rows = await TaskWorkSession.find({
+      employee: employeeId, endTime: null, ...(startedBefore ? { startTime: { $lt: startedBefore } } : {}),
+    }).session(session);
+    for (const row of rows) await this.endSession(row._id.toString(), reason, cutoff, session);
+  }
+
+  async closeRunningForTask(taskId: string, reason: ITaskWorkSession['endReason'], cutoff: Date, session: ClientSession, removedEmployees?: string[]) {
+    const rows = await TaskWorkSession.find({
+      task: taskId, endTime: null, ...(removedEmployees ? { employee: { $in: removedEmployees } } : {}),
+    }).session(session);
+    for (const row of rows) await this.endSession(row._id.toString(), reason, cutoff, session);
   }
 
   async totalSecondsForTaskEmployee(task: string, employee: string): Promise<number> {
@@ -85,12 +106,12 @@ export class TaskWorkSessionRepository {
     return result[0]?.total ?? 0;
   }
 
-  async hasOverlap(employee: string, startTime: Date, endTime: Date): Promise<boolean> {
+  async hasOverlap(employee: string, startTime: Date, endTime: Date, session?: ClientSession): Promise<boolean> {
     const count = await TaskWorkSession.countDocuments({
       employee,
       startTime: { $lt: endTime },
       $or: [{ endTime: null }, { endTime: { $gt: startTime } }],
-    });
+    }).session(session ?? null);
     return count > 0;
   }
 

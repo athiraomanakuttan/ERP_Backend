@@ -1,15 +1,20 @@
+import { ClientSession } from 'mongoose';
 import { AttendanceSession, IAttendanceSession } from '../models/Attendance.model';
 
 export class AttendanceRepository {
-  async findOpenSessionForEmployee(employeeId: string, workDate?: string): Promise<IAttendanceSession | null> {
+  async findOpenSessionForEmployee(employeeId: string, workDate?: string, session?: ClientSession): Promise<IAttendanceSession | null> {
     const filter: Record<string, unknown> = { employee: employeeId, checkOutTime: null };
     if (workDate) filter.workDate = workDate;
-    return AttendanceSession.findOne(filter).sort({ checkInTime: -1 });
+    return AttendanceSession.findOne(filter).sort({ checkInTime: -1 }).session(session ?? null);
   }
 
 
-  async findStaleOpenSessionsForEmployee(employeeId: string, beforeWorkDate: string): Promise<IAttendanceSession[]> {
-    return AttendanceSession.find({ employee: employeeId, checkOutTime: null, workDate: { $lt: beforeWorkDate } }).sort('workDate');
+  async findOpenSessionsForEmployee(employeeId: string, session?: ClientSession): Promise<IAttendanceSession[]> {
+    return AttendanceSession.find({ employee: employeeId, checkOutTime: null }).sort({ checkInTime: 1 }).session(session ?? null);
+  }
+
+  async findStaleOpenSessionsForEmployee(employeeId: string, beforeWorkDate: string, session?: ClientSession): Promise<IAttendanceSession[]> {
+    return AttendanceSession.find({ employee: employeeId, checkOutTime: null, workDate: { $lt: beforeWorkDate } }).sort('workDate').session(session ?? null);
   }
 
   async findStaleOpenSessionsForEmployees(employeeIds: string[], beforeWorkDate: string): Promise<IAttendanceSession[]> {
@@ -32,38 +37,19 @@ export class AttendanceRepository {
       .populate({ path: 'employee', select: 'firstName lastName email employeeCode branch', populate: { path: 'branch', select: 'timezone' } });
   }
 
-  async checkIn(employeeId: string, workDate: string): Promise<IAttendanceSession> {
-    return AttendanceSession.create({ employee: employeeId, workDate, checkInTime: new Date(), breaks: [] });
+  async checkIn(employeeId: string, workDate: string, now: Date, session: ClientSession): Promise<IAttendanceSession> {
+    const [created] = await AttendanceSession.create([{ employee: employeeId, workDate, checkInTime: now, breaks: [] }], { session });
+    return created;
   }
 
-  async checkOut(sessionId: string): Promise<IAttendanceSession | null> {
-    const session = await AttendanceSession.findById(sessionId);
-    if (!session || session.checkOutTime) return session;
-    const now = new Date();
-    session.checkOutTime = now;
-    for (const entry of session.breaks) if (!entry.breakEnd) entry.breakEnd = now;
-    await session.save();
-    return session;
+  async hasOverlap(employeeId: string, excludeId: string | undefined, start: Date, end: Date | null | undefined, session: ClientSession): Promise<boolean> {
+    return !!(await AttendanceSession.exists({
+      employee: employeeId, ...(excludeId ? { _id: { $ne: excludeId } } : {}),
+      ...(end ? { checkInTime: { $lt: end } } : {}),
+      $or: [{ checkOutTime: null }, { checkOutTime: { $gt: start } }],
+    }).session(session));
   }
 
-  async startBreak(sessionId: string): Promise<IAttendanceSession | null> {
-    return AttendanceSession.findByIdAndUpdate(
-      sessionId,
-      { $push: { breaks: { breakStart: new Date(), breakEnd: null } } },
-      { new: true }
-    );
-  }
-
-  async endBreak(sessionId: string): Promise<IAttendanceSession | null> {
-    const session = await AttendanceSession.findById(sessionId);
-    if (!session) return null;
-    const openBreak = session.breaks.find((b) => !b.breakEnd);
-    if (openBreak) {
-      openBreak.breakEnd = new Date();
-      await session.save();
-    }
-    return session;
-  }
 }
 
 export const attendanceRepository = new AttendanceRepository();
