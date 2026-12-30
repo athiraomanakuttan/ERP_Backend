@@ -149,38 +149,90 @@ export class TaskWorkSessionRepository {
     { page = 1, limit = 20 }: { page?: number; limit?: number }
   ) {
     const query = await this.buildFilter(filters);
+    // Filter missing and soft-deleted task/employee references before pagination,
+    // counting, or summing. The stored work sessions remain untouched for audit
+    // and historical reports; only the operational Work Time list is filtered.
+    page = Number.isSafeInteger(page) && page > 0 ? page : 1;
+    limit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 100) : 20;
     const skip = (page - 1) * limit;
-    const [items, total, summary] = await Promise.all([
-      TaskWorkSession.find(query)
-        .sort({ startTime: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate('employee', 'firstName lastName email')
-        .populate({ path: 'task', select: 'title project', populate: { path: 'project', select: 'name' } })
-        .populate('createdBy', 'firstName lastName email')
-        .lean(),
-      TaskWorkSession.countDocuments(query),
-      TaskWorkSession.aggregate([
-        { $match: query },
-        {
-          $group: {
-            _id: null,
-            totalSeconds: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$endTime', null] }, null] }, { $max: [0, { $ifNull: ['$durationSeconds', { $round: [{ $divide: [{ $subtract: ['$endTime', '$startTime'] }, 1000] }, 0] }] }] }, 0] } },
-            manualSessions: { $sum: { $cond: [{ $eq: ['$entryType', 'manual'] }, 1, 0] } },
-            runningSessions: { $sum: { $cond: [{ $eq: ['$endTime', null] }, 1, 0] } },
-            sessionCount: { $sum: 1 },
-          },
+    const [result] = await TaskWorkSession.aggregate([
+      { $match: query },
+      {
+        $lookup: {
+          from: 'tasks',
+          let: { ref: '$task' },
+          pipeline: [
+            { $match: { isDeleted: { $ne: true }, $expr: { $eq: ['$_id', '$$ref'] } } },
+            { $project: { title: 1, project: 1 } },
+          ],
+          as: 'taskDoc',
         },
-      ]),
+      },
+      { $unwind: '$taskDoc' },
+      {
+        $lookup: {
+          from: 'employees',
+          let: { ref: '$employee' },
+          pipeline: [
+            { $match: { isDeleted: { $ne: true }, $expr: { $eq: ['$_id', '$$ref'] } } },
+            { $project: { firstName: 1, lastName: 1, email: 1 } },
+          ],
+          as: 'employeeDoc',
+        },
+      },
+      { $unwind: '$employeeDoc' },
+      {
+        $facet: {
+          items: [
+            { $sort: { startTime: -1, _id: -1 } },
+            { $skip: skip },
+            { $limit: limit },
+            {
+              $lookup: {
+                from: 'projects', let: { ref: '$taskDoc.project' },
+                pipeline: [{ $match: { $expr: { $eq: ['$_id', '$$ref'] } } }, { $project: { name: 1 } }],
+                as: 'projectDoc',
+              },
+            },
+            {
+              $lookup: {
+                from: 'employees', let: { ref: '$createdBy' },
+                pipeline: [{ $match: { $expr: { $eq: ['$_id', '$$ref'] } } }, { $project: { firstName: 1, lastName: 1, email: 1 } }],
+                as: 'creatorDoc',
+              },
+            },
+            {
+              $set: {
+                employee: '$employeeDoc',
+                task: { $mergeObjects: ['$taskDoc', { project: { $ifNull: [{ $arrayElemAt: ['$projectDoc', 0] }, null] } }] },
+                createdBy: { $ifNull: [{ $arrayElemAt: ['$creatorDoc', 0] }, null] },
+              },
+            },
+            { $unset: ['taskDoc', 'employeeDoc', 'projectDoc', 'creatorDoc'] },
+          ],
+          summary: [
+            {
+              $group: {
+                _id: null,
+                totalSeconds: { $sum: { $cond: [{ $ne: [{ $ifNull: ['$endTime', null] }, null] }, { $max: [0, { $ifNull: ['$durationSeconds', { $round: [{ $divide: [{ $subtract: ['$endTime', '$startTime'] }, 1000] }, 0] }] }] }, 0] } },
+                manualSessions: { $sum: { $cond: [{ $eq: ['$entryType', 'manual'] }, 1, 0] } },
+                runningSessions: { $sum: { $cond: [{ $eq: [{ $ifNull: ['$endTime', null] }, null] }, 1, 0] } },
+                sessionCount: { $sum: 1 },
+              },
+            },
+          ],
+        },
+      },
     ]);
-
+    const summary = result?.summary?.[0] ?? { totalSeconds: 0, manualSessions: 0, runningSessions: 0, sessionCount: 0 };
+    const total = summary.sessionCount;
     return {
-      items,
+      items: result?.items ?? [],
       total,
       page,
       limit,
       totalPages: Math.ceil(total / limit) || 1,
-      summary: summary[0] ?? { totalSeconds: 0, manualSessions: 0, runningSessions: 0, sessionCount: 0 },
+      summary,
     };
   }
   async totalsForTaskIds(taskIds: string[]): Promise<Record<string, number>> {
