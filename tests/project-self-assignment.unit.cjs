@@ -1,0 +1,42 @@
+// Exercises service authorization and the actual Mongo query shape with an isolated model stub.
+const assert = require('node:assert/strict');
+const { projectService } = require('../dist/services/project.service');
+const { taskService } = require('../dist/services/task.service');
+const { Project } = require('../dist/models/Project.model');
+const { projectRepository } = require('../dist/repositories/ProjectRepository');
+const { taskRepository } = require('../dist/repositories/TaskRepository');
+const { employeeRepository } = require('../dist/repositories/EmployeeRepository');
+const me = '507f1f77bcf86cd799439011', other = '507f1f77bcf86cd799439012';
+const ownProject = '507f1f77bcf86cd799439013', otherProject = '507f1f77bcf86cd799439014';
+const actor = {id:me,isAdmin:false,permissionKeys:['projects:view_assigned','projects:create','tasks:view_assigned','tasks:create']};
+const rows = new Map([[ownProject,{_id:ownProject,createdBy:me,teamMembers:[]}],[otherProject,{_id:otherProject,createdBy:other,teamMembers:[me]}]]);
+let calls = 0;
+Project.findOneAndUpdate = async (q,u,opts) => {
+ calls++; assert.deepEqual(q.isDeleted,{$ne:true}); assert.equal(opts.runValidators,true);
+ const row = rows.get(q._id); if(!row || q.createdBy!==row.createdBy) return null;
+ assert.equal(u.$addToSet.teamMembers,q.createdBy);
+ if(!row.teamMembers.includes(q.createdBy))row.teamMembers.push(q.createdBy);
+ return row;
+};
+projectRepository.findByIdPopulatedScoped=async id=>rows.get(id);
+projectRepository.isEmployeeMember=async(id,employee)=>rows.get(id)?.teamMembers.includes(employee);
+taskRepository.create=async data=>({...data,_id:'new-task'});
+employeeRepository.findAdmin=async()=>null;
+(async()=>{
+ await assert.rejects(()=>taskService.create({title:'Test task',project:ownProject,assignees:[me]},actor),/must be added/);
+ await projectService.addTeamMember(actor,ownProject,me);
+ await projectService.addTeamMember(actor,ownProject,me);
+ assert.deepEqual(rows.get(ownProject).teamMembers,[me]);
+ const task=await taskService.create({title:'Test task',project:ownProject,assignees:[me]},actor);
+ assert.deepEqual(task.assignees,[me]); await assert.rejects(()=>taskService.create({title:'Unauthorized task',project:ownProject,assignees:[other]},actor),/only create a task assigned to yourself/); console.log('PASS own project self join, duplicate safe, self-assigned task');
+ await assert.rejects(()=>projectService.addTeamMember(actor,otherProject,me),/not found/i);
+ await assert.rejects(()=>projectService.addTeamMember(actor,ownProject,other),/only add yourself/i);
+ await assert.rejects(()=>projectService.addTeamMember({...actor,permissionKeys:['projects:view_assigned']},ownProject,me),/only add yourself/i);
+ await assert.rejects(()=>projectService.addTeamMember({...actor,permissionKeys:['tasks:create']},ownProject,me),/access/i);
+ assert.equal(calls,3); console.log('PASS no other project, employee, or permission escalation');
+ let authorized;
+ projectRepository.updateScoped=async(id,employee,scope,u)=>{authorized={id,employee,scope,u};return rows.get(id)};
+ await projectService.addTeamMember({...actor,permissionKeys:[...actor.permissionKeys,'projects:assign']},ownProject,other);
+ assert.deepEqual(authorized,{id:ownProject,employee:me,scope:'assigned',u:{$addToSet:{teamMembers:other}}});
+ console.log('PASS original authorized project assignment unchanged');
+})().catch(e=>{console.error(e);process.exitCode=1});

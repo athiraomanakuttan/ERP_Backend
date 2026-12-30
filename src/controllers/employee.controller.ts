@@ -29,8 +29,8 @@ export const list = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const search = asyncHandler(async (req: Request, res: Response) => {
-  const { q } = req.query as { q?: string };
-  const results = await employeeService.search(currentActor(req), q ?? '');
+  const { q, excludeAdmins } = req.query as { q?: string; excludeAdmins?: string };
+  const results = await employeeService.search(currentActor(req), q ?? '', excludeAdmins === 'true');
   sendSuccess(res, { message: 'Employees found', data: results });
 });
 

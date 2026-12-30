@@ -44,9 +44,10 @@ export class EmployeeRepository extends BaseRepository<IEmployee> {
     return { _id: null } as unknown as FilterQuery<IEmployee>;
   }
 
-  async searchActiveScoped(query: string, actorId: string, scope: EmployeeVisibilityScope, limit = 20): Promise<IEmployee[]> {
+  async searchActiveScoped(query: string, actorId: string, scope: EmployeeVisibilityScope, limit = 20, excludeAdmins = false): Promise<IEmployee[]> {
     return Employee.find({
       ...this.accessFilter(actorId, scope),
+      ...(excludeAdmins ? { isAdmin: { $ne: true } } : {}),
       isDeleted: { $ne: true },
       status: 'active',
       ...multiWordSearch(query, ['firstName', 'lastName', 'email', 'employeeCode']),
