@@ -9,6 +9,7 @@ export type NotificationType =
   | 'leave_requested'
   | 'leave_approved'
   | 'leave_rejected'
+  | 'leave_upcoming'
   | 'announcement_published';
 
 export interface INotification extends Document {
@@ -19,6 +20,7 @@ export interface INotification extends Document {
   message: string;
   relatedEntityType?: string; // 'Task' | 'Project' | 'LeaveRequest' | 'ClientCompany'
   relatedEntityId?: Types.ObjectId;
+  reminderKey?: string; // unique recipient + employee + local leave date
   isRead: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -39,6 +41,7 @@ const notificationSchema = new Schema<INotification>(
         'leave_requested',
         'leave_approved',
         'leave_rejected',
+        'leave_upcoming',
         'announcement_published',
       ],
     },
@@ -46,11 +49,19 @@ const notificationSchema = new Schema<INotification>(
     message: { type: String, required: true },
     relatedEntityType: { type: String },
     relatedEntityId: { type: Schema.Types.ObjectId },
+    reminderKey: { type: String, select: false },
     isRead: { type: Boolean, default: false, index: true },
   },
   { timestamps: true }
 );
 
 notificationSchema.index({ recipient: 1, isRead: 1, createdAt: -1 });
+
+export const leaveReminderIndexOptions = {
+  name: 'unique_leave_reminder_key',
+  unique: true,
+  partialFilterExpression: { reminderKey: { $type: 'string' } },
+} as const;
+notificationSchema.index({ reminderKey: 1 }, leaveReminderIndexOptions);
 
 export const Notification = model<INotification>('Notification', notificationSchema);

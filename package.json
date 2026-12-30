@@ -18,7 +18,9 @@
     "test:phase12:unit": "npm run build && node tests/phase-1-2.unit.cjs",
     "test:phase3": "npm run build && node tests/phase-3.integration.cjs",
     "test:phase3:unit": "npm run build && node tests/phase-3.unit.cjs",
-    "audit:work-state": "ts-node src/scripts/auditWorkState.ts --read-only"
+    "audit:work-state": "ts-node src/scripts/auditWorkState.ts --read-only",
+    "test:upcoming-leave:unit": "npm run build && node tests/upcoming-leave.unit.cjs",
+    "test:upcoming-leave": "npm run build && node tests/upcoming-leave.integration.cjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

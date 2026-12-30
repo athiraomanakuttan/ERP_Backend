@@ -8,5 +8,6 @@ router.use(authenticate);
 
 router.get('/admin', requireAdmin, controller.admin);
 router.get('/me', controller.mine);
+router.get('/upcoming-leave', controller.upcomingLeave);
 
 export default router;

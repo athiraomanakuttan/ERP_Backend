@@ -67,4 +67,6 @@ leaveRequestSchema.pre('validate', function (next) {
   next();
 });
 
+leaveRequestSchema.index({ status: 1, employee: 1, startDate: 1, endDate: 1 });
+
 export const LeaveRequest = model<ILeaveRequest>('LeaveRequest', leaveRequestSchema);
