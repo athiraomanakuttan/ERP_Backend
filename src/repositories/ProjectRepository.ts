@@ -88,6 +88,15 @@ export class ProjectRepository extends BaseRepository<IProject> {
     );
   }
 
+  /** A creator may join their own project; never another project or employee. */
+  async addCreatorAsMember(projectId: string, creatorId: string): Promise<IProject | null> {
+    return Project.findOneAndUpdate(
+      { _id: projectId, isDeleted: { $ne: true }, createdBy: creatorId },
+      { $addToSet: { teamMembers: creatorId } },
+      { new: true, runValidators: true }
+    );
+  }
+
   async softDeleteScoped(id: string, actorId: string, scope: ResourceVisibilityScope): Promise<IProject | null> {
     return Project.findOneAndUpdate(
       { _id: id, isDeleted: { $ne: true }, ...this.accessFilter(actorId, scope) },

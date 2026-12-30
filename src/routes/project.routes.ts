@@ -17,7 +17,7 @@ router.post('/', requirePermission('projects:create'), requireFieldPermission(['
 router.put('/:id', requirePermission('projects:edit'), requireFieldPermission(['projectManager'], 'projects:assign'), validate({ body: updateProjectSchema }), controller.update);
 router.post(
   '/:id/team-members',
-  requirePermission('projects:assign'),
+  requirePermission('projects:assign', 'tasks:create'),
   validate({ body: teamMemberSchema }),
   controller.addTeamMember
 );

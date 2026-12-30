@@ -126,7 +126,13 @@ export class ProjectService {
   async addTeamMember(actor: ResourceAccessContext, id: string, employeeId: string) {
     const scope = getProjectVisibilityScope(actor);
     if (scope === 'none') throw AppError.forbidden('You do not have access to this project');
-    const project = await projectRepository.updateScoped(id, actor.id, scope, { $addToSet: { teamMembers: employeeId } });
+    const canAssign = actor.isAdmin || actor.permissionKeys.includes('projects:assign');
+    if (!canAssign && (employeeId !== actor.id || !actor.permissionKeys.includes('tasks:create'))) {
+      throw AppError.forbidden('You can only add yourself to a project you created');
+    }
+    const project = canAssign
+      ? await projectRepository.updateScoped(id, actor.id, scope, { $addToSet: { teamMembers: employeeId } })
+      : await projectRepository.addCreatorAsMember(id, actor.id);
     if (!project) throw AppError.notFound('Project not found');
     return projectRepository.findByIdPopulatedScoped(id, actor.id, scope);
   }

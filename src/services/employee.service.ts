@@ -130,10 +130,10 @@ export class EmployeeService {
     if (!result) throw AppError.notFound('Employee not found');
   }
 
-  async search(actor: EmployeeAccessContext, query: string) {
+  async search(actor: EmployeeAccessContext, query: string, excludeAdmins = false) {
     const scope = getEmployeeVisibilityScope(actor);
     if (scope === 'none') throw AppError.forbidden('You do not have permission to view employees');
-    return employeeRepository.searchActiveScoped(query, actor.id, scope);
+    return employeeRepository.searchActiveScoped(query, actor.id, scope, 20, excludeAdmins);
   }
 }
 
